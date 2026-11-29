@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +71,68 @@ static void same(const char *a, const char *b)
     fclose(g);
 }
 
+/* Processes that are not kernel threads. They must outlive what a shell or a
+ * terminal could send, and nothing else. */
+static void others(void)
+{
+    struct dirent **e;
+    char path[300], b[256], t[200];
+    int n = scandir("/proc", &e, NULL, cmp_names);
+    for (int i = 0; i < n; i++) {
+        int pid = atoi(e[i]->d_name), ppid = 0;
+        char state = 0, comm[32] = "";
+        if (pid < 2)
+            continue;
+        snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+        FILE *f = fopen(path, "r");
+        if (!f || fscanf(f, "%*d (%31[^)]) %c %d", comm, &state, &ppid) != 3)
+            ppid = 2;
+        if (f)
+            fclose(f);
+        if (ppid == 2 || pid == 2)
+            continue;
+        P("process %s ppid %d state %c", comm, ppid, state);
+        snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+        f = fopen(path, "r");
+        b[f ? fread(b, 1, 200, f) : 0] = 0;
+        if (f)
+            fclose(f);
+        P("process cmdline %s", b);
+        snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", pid);
+        lines(path, "process oom_score_adj", NULL);
+        snprintf(path, sizeof(path), "/proc/%d/status", pid);
+        lines(path, "process", "SigBlk");
+        snprintf(path, sizeof(path), "/proc/%d/cwd", pid);
+        ssize_t k = readlink(path, t, sizeof(t) - 1);
+        t[k < 0 ? 0 : k] = 0;
+        P("process cwd %s", t);
+        for (int d = 0; d < 1024; d++) {
+            snprintf(path, sizeof(path), "/proc/%d/fd/%d", pid, d);
+            k = readlink(path, t, sizeof(t) - 1);
+            if (k > 0) {
+                t[k] = 0;
+                P("process fd %s", t);
+            }
+        }
+        snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+        f = fopen(path, "r");
+        int maps = 0;
+        while (f && fgets(b, sizeof(b), f))
+            maps += strstr(b, "/fb") != NULL;
+        if (f)
+            fclose(f);
+        P("process framebuffer mappings %d", maps);
+        static const int sigs[] = {SIGHUP, SIGINT, SIGQUIT, SIGALRM, SIGPIPE, SIGUSR1, SIGSEGV, SIGTERM};
+        for (int s = 0; s < 8; s++) {
+            kill(pid, sigs[s]);
+            usleep(100000);
+            int w = waitpid(pid, NULL, WNOHANG);
+            if (w == pid)
+                P("process ended by signal %d", sigs[s]);
+        }
+    }
+}
+
 static void meta(void)
 {
     static const char *const names[] = {"install_status", "active", "one_shot_boot", "lp_names"};
@@ -107,7 +170,6 @@ int main(int argc, char **argv, char **envp)
     for (; *envp; envp++)
         P("env %s", *envp);
     P("umask %o cwd %s", umask(022), getcwd(b, sizeof(b)));
-    P("children %s", waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD ? "none" : "SOME");
     list("/");
     list("/dev");
     list("/proc");
@@ -134,6 +196,8 @@ int main(int argc, char **argv, char **envp)
             P("fd %d %s", i, t);
         }
     }
+    others();
+    P("children %s", waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD ? "none" : "SOME");
     meta();
     P("end");
     fflush(con);

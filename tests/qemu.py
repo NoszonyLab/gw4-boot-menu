@@ -197,7 +197,8 @@ def boot(program, image=None, keys=(), cmdline='', gpu=True, keyboard=True, extr
     r = Result()
     r.text = open(f'{WORK}/log', 'rb').read().decode('latin1').replace('\r', '')
     r.stub = [l[6:] for l in r.text.split('\n') if l.startswith('stub: ')]
-    r.state = [l for l in r.stub if not l.startswith('meta')]
+    r.state = [l for l in r.stub if not l.startswith(('meta', 'process'))]
+    r.process = [l[8:] for l in r.stub if l.startswith('process ')]
     r.meta = {l.split()[1]: l.split(None, 2)[2] for l in r.stub if l.startswith('meta ') and len(l.split()) > 2}
     r.menu = re.findall(r'\[ *([\d.]+)\] bootmenu: (.*)', r.text)
     r.run = float(re.search(r'\[ *([\d.]+)\] Run /init', r.text).group(1)) if 'Run /init' in r.text else None
@@ -230,8 +231,21 @@ def check(name, cond, r):
     print(f'ok: {name}')
 
 
+# the process that keeps the framebuffer open after a menu
+HOLDER = ['bootmenu-hold ppid 1 state S', 'cmdline bootmenu-hold', 'oom_score_adj -1000',
+          'SigBlk:\t0000000000000000', 'cwd /', 'fd /.bootmenu/fb (deleted)', 'framebuffer mappings 0',
+          'ended by signal 15']
+
+
 def handed_over(name, r):
-    """the stub saw exactly what it sees without the menu"""
+    """the stub saw exactly what it sees without the menu, and the holder of
+    the framebuffer if there was a menu"""
+    ended = [m[1] for m in r.menu if m[1].startswith('menu ended with ')]
+    shown = bool(ended) and int(ended[0].split()[-1]) >= 64
+    if r.process != (HOLDER if shown else []):
+        print('\n'.join(r.process))
+    check(f'{name}: {"one process left, holding the framebuffer" if shown else "no process left"}',
+          r.process == (HOLDER if shown else []), r)
     if r.state != baseline.state:
         import difflib
         print('\n'.join(difflib.unified_diff(baseline.state, r.state, lineterm='')))
@@ -297,10 +311,10 @@ for name, kw in (('charger', {'cmdline': 'androidboot.mode=charger'}), ('recover
     r = boot('bootmenu', img, **kw)
     if 'extra' in kw:
         b2 = boot(None, img, **kw)
-        check(f'{name}: handover', r.state == b2.state, r)
+        check(f'{name}: handover, no process left', not r.process and r.state == b2.state, r)
     else:
         b2 = boot(None, img, **kw)
-        check(f'{name}: handover', r.state == b2.state and r.stub[-1] == 'end', r)
+        check(f'{name}: handover, no process left', not r.process and r.state == b2.state and r.stub[-1] == 'end', r)
     check(f'{name}: no menu, nothing written', r.menu[-1][1] == 'not a normal boot' and digest(img) == d, r)
 
 img = disk(BASE)
