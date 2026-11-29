@@ -27,7 +27,7 @@ struct menu {
 
     const char *label[MENU_MAX]; /* label[0] is the default */
     int n;
-    int idle_ms, cap_ms, end_ms;
+    int idle_ms, cap_ms;
 };
 
 /* Index of the chosen entry; 0 after a timeout. */

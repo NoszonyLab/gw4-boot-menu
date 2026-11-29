@@ -5,7 +5,8 @@
  * The previous /init (magiskinit) waits in /.bootmenu/init. It is put back
  * before anything else happens, and every way out of here, including a crash,
  * ends in executing it with the same arguments and environment. Nothing stays
- * mounted and /.bootmenu is gone by then.
+ * mounted and /.bootmenu is gone by then. After a menu one process is left, which
+ * keeps the framebuffer open (see hold_display).
  *
  * PID 1 reads the state of DSU, a child shows the menu, and PID 1 arms the
  * chosen slot after the child has ended in time with a valid answer.
@@ -15,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -23,6 +25,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
@@ -121,7 +124,8 @@ static void pan(void *ctx)
     (void)ctx;
     var.yoffset = 0;
     var.activate = FB_ACTIVATE_NOW;
-    ioctl(fb_fd, FBIOPAN_DISPLAY, &var);
+    if (ioctl(fb_fd, FBIOPAN_DISPLAY, &var) < 0)
+        say("pan: %s", strerror(errno));
 }
 
 /* Bit of a sysfs input bitmap: 64-bit words in hex, most significant first. */
@@ -203,6 +207,79 @@ static int open_display(struct menu *m)
     return 0;
 }
 
+/* Shows up in ps: the strings of argv and envp follow each other on the stack. */
+static void set_name(const char *name)
+{
+    char *end = g_argv[0];
+    for (int i = 0; g_argv[i]; i++)
+        if (g_argv[i] == end)
+            end += strlen(end) + 1;
+    for (int i = 0; g_envp[i]; i++)
+        if (g_envp[i] == end)
+            end += strlen(end) + 1;
+    size_t room = end - g_argv[0];
+    if (room > strlen(name)) {
+        memset(g_argv[0], 0, room);
+        strcpy(g_argv[0], name);
+    }
+    prctl(PR_SET_NAME, name);
+}
+
+/* decon_release() turns the panel off when an open file of the framebuffer goes
+ * away, even if others are left. This process inherits ours and keeps it until
+ * the shutdown, so the last frame stays on the panel until the composer draws. */
+static void __attribute__((noreturn)) hold(struct menu *m, size_t fb_size)
+{
+    sigset_t none;
+
+    prctl(PR_SET_PDEATHSIG, 0);
+    setsid();
+    for (int s = 1; s < NSIG; s++)
+        signal(s, s == SIGTERM ? SIG_DFL : SIG_IGN);
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    set_name("bootmenu-hold");
+    munmap(m->fb, fb_size);
+    munmap(m->back, (size_t)m->w * m->h * 4);
+    if (chdir("/") < 0)
+        errno = 0;
+    for (int fd = 0; fd < 1024; fd++) /* closes the pipe of hold_display() too */
+        if (fd != fb_fd)
+            close(fd);
+    for (;;)
+        pause();
+}
+
+static void hold_display(struct menu *m)
+{
+    int ready[2] = {-1, -1};
+    struct fb_fix_screeninfo fix;
+
+    if (ioctl(fb_fd, FBIOGET_FSCREENINFO, &fix) == 0 && pipe2(ready, O_CLOEXEC) == 0) {
+        pid_t pid = fork();
+        if (pid == 0)
+            hold(m, fix.smem_len);
+        close(ready[1]);
+        if (pid > 0) {
+            /* until it has let go of everything else */
+            struct pollfd p = {.fd = ready[0], .events = POLLIN};
+            poll(&p, 1, 500);
+            return;
+        }
+    }
+    say("cannot hold the display: %s", strerror(errno));
+}
+
+static void survive_oom(void)
+{
+    int fd = open(PROC "/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    if (write(fd, "-1000", 5) != 5)
+        say("oom_score_adj: %s", strerror(errno));
+    close(fd);
+}
+
 static int menu_child(void)
 {
     static struct menu m;
@@ -226,7 +303,6 @@ static int menu_child(void)
     m.n = n;
     m.idle_ms = IDLE_MS;
     m.cap_ms = CAP_MS;
-    m.end_ms = 400;
 
     for (int t = 0; t <= DISPLAY_MS && !ok; t += 50) {
         ok = access(SYS "/class/graphics/fb0/dev", R_OK) == 0 && open_keys(&m) == 0;
@@ -245,9 +321,9 @@ static int menu_child(void)
         return 1;
     }
     int sel = menu_run(&m);
-    /* The last close turns the panel off and leaves decon in the state OFF, a
-     * clean starting point for the composer. Wait for it here, not in exit. */
-    close(fb_fd);
+    survive_oom(); /* inherited by the process that holds the display */
+    hold_display(&m);
+    close(fb_fd); /* here, not in exit: without hold() the panel goes off now */
     return sel > 0 && sel < n ? EXIT_CHOICE + 1 + slot_of[sel] : EXIT_CHOICE;
 }
 
@@ -336,7 +412,6 @@ static void menu(void)
     if (mount("proc", PROC, "proc", 0, NULL) < 0 ||
         read_file(PROC "/cmdline", cmdline, sizeof(cmdline)) <= 0)
         return;
-    umount2(PROC, MNT_DETACH);
     if (!cmdline_is_normal_boot(cmdline) || !access("/sbin/recovery", F_OK) ||
         !access("/system/bin/recovery", F_OK)) {
         say("not a normal boot");

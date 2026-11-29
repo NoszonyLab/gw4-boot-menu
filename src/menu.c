@@ -132,8 +132,6 @@ static void farewell(struct menu *m, int sel)
     snprintf(line, sizeof(line), "%s", m->label[sel]);
     centered(m, m->h / 2 + 4, line, WHITE);
     show(m);
-    if (m->end_ms > 0)
-        usleep((useconds_t)m->end_ms * 1000);
 }
 
 int menu_run(struct menu *m)

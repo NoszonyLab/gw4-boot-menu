@@ -28,8 +28,10 @@ written are `install_status`, `active` and `one_shot_boot` in
 `/metadata/gsi/dsu`, `install_status` last. A file system with recorded errors is
 not touched. Messages go to the kernel log (`dmesg | grep bootmenu`).
 
-`decon` turns the panel off when the framebuffer is closed, so the screen is dark
-from the end of the menu until the boot animation.
+The kernel turns the panel off whenever an open framebuffer file goes away. After a
+menu a process named `bootmenu-hold` therefore stays until shutdown and holds it, so
+"Starting ..." is on the screen until the boot animation. If it is killed, the screen
+goes off once and comes back with the next wake.
 
 ## Build
 
