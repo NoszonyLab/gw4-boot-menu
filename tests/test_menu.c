@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/* The menu loop with a framebuffer in memory and pipes instead of evdev. */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <stdio.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../src/menu.h"
+
+#define W 450
+#define H 450
+#define GUARD 0x5aa55aa5u
+
+static uint32_t fb[(H * 2 + 1) * W], back[W * H];
+static int pipes[2][2], frames;
+static const char *shot; /* raw RGBA of frame 'shot_at' */
+static int shot_at;
+
+static void present(void *ctx)
+{
+    (void)ctx;
+    if (++frames == shot_at && shot) {
+        FILE *f = fopen(shot, "w");
+        assert(f && fwrite(fb, 4, W * H, f) == W * H);
+        fclose(f);
+    }
+}
+
+static long ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
+static void key(int p, int type, int code, int value)
+{
+    struct input_event e = {.type = type, .code = code, .value = value};
+    assert(write(pipes[p][1], &e, sizeof(e)) == sizeof(e));
+}
+
+static struct menu make(int idle, int cap)
+{
+    struct menu m = {.fb = fb, .back = back, .w = W, .h = H, .stride = W, .present = present,
+                     .label = {"One UI", "Pixel (Wear OS)", "AsteroidOS"}, .n = 3,
+                     .idle_ms = idle, .cap_ms = cap};
+    for (int i = 0; i < 2; i++) {
+        assert(!pipe2(pipes[i], O_NONBLOCK));
+        m.in[i].fd = pipes[i][0];
+        m.in[i].events = POLLIN;
+    }
+    m.nin = 2;
+    frames = 0;
+    for (unsigned i = H * W; i < sizeof(fb) / 4; i++)
+        fb[i] = GUARD;
+    return m;
+}
+
+static void done(void)
+{
+    for (int i = 0; i < 2; i++) {
+        close(pipes[i][0]);
+        close(pipes[i][1]);
+    }
+    for (unsigned i = H * W; i < sizeof(fb) / 4; i++)
+        assert(fb[i] == GUARD);
+}
+
+#define NEXT(p) key(p, EV_KEY, KEY_APPSELECT, 1)
+#define OK(p) key(p, EV_KEY, KEY_POWER, 1)
+
+int main(int argc, char **argv)
+{
+    struct menu m;
+    long t;
+    char name[256];
+    assert(argc == 2);
+
+    m = make(300, 2000); /* timeout */
+    t = ms();
+    assert(menu_run(&m) == 0);
+    t = ms() - t;
+    assert(t >= 300 && t < 600);
+    done();
+
+    for (int n = 0; n < 5; n++) { /* keys of two devices */
+        m = make(2000, 4000);
+        for (int i = 0; i < n; i++)
+            NEXT(0);
+        OK(1);
+        OK(0); /* if it is read first */
+        int r = menu_run(&m);
+        assert(r == n % 3 || r == 0);
+        done();
+        m = make(2000, 4000);
+        for (int i = 0; i < n; i++)
+            NEXT(0);
+        OK(0);
+        assert(menu_run(&m) == n % 3);
+        done();
+    }
+
+    m = make(300, 2000); /* moved but not confirmed: the default */
+    NEXT(0);
+    assert(menu_run(&m) == 0);
+    done();
+
+    m = make(300, 2000); /* releases, repeats, other keys and events are ignored */
+    key(0, EV_KEY, KEY_POWER, 0);
+    key(0, EV_KEY, KEY_POWER, 2);
+    key(0, EV_KEY, KEY_HOMEPAGE, 1);
+    key(0, EV_SYN, SYN_DROPPED, 1);
+    key(0, EV_ABS, KEY_POWER, 1);
+    t = ms();
+    assert(menu_run(&m) == 0 && ms() - t >= 300);
+    done();
+
+    m = make(300, 900); /* the cap holds against endless key presses */
+    pid_t p = fork();
+    if (!p) {
+        for (;;) {
+            NEXT(0);
+            usleep(50000);
+        }
+    }
+    t = ms();
+    assert(menu_run(&m) == 0);
+    t = ms() - t;
+    assert(t >= 900 && t < 1300);
+    kill(p, 9);
+    done();
+
+    m = make(300, 2000); /* a device that went away does not spin or hang */
+    close(pipes[0][1]);
+    pipes[0][1] = -1;
+    t = clock();
+    assert(menu_run(&m) == 0 && m.in[0].fd == -1 && m.in[1].fd >= 0);
+    done();
+
+    m = make(300, 2000); /* no input at all */
+    m.nin = 0;
+    assert(menu_run(&m) == 0);
+    done();
+
+    m = make(300, 2000);
+    m.n = 0;
+    assert(menu_run(&m) == 0 && !frames);
+    done();
+
+    snprintf(name, sizeof(name), "%s/menu.raw", argv[1]);
+    m = make(5000, 20000);
+    shot = name;
+    shot_at = 1;
+    OK(0);
+    menu_run(&m);
+    done();
+    snprintf(name, sizeof(name), "%s/menu-selected.raw", argv[1]);
+    m = make(5000, 20000);
+    shot_at = 2;
+    NEXT(0);
+    p = fork();
+    if (!p) {
+        usleep(600000);
+        OK(0);
+        _exit(0);
+    }
+    assert(menu_run(&m) == 1);
+    done();
+    puts("menu: ok");
+    return 0;
+}

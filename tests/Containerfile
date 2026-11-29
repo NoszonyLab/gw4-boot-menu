@@ -1,0 +1,4 @@
+FROM docker.io/library/debian:bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends gcc make bc flex bison \
+    libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-arm-linux-gnueabi \
+    libc6-dev-armel-cross perl libssl-dev cpio
