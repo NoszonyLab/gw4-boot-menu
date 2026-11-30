@@ -60,6 +60,10 @@
 #define DEVICE_MS 3000     /* wait for the eMMC */
 #define DISPLAY_MS 1000    /* wait for the framebuffer and the keys */
 
+#ifndef RTC
+#define RTC "/class/rtc/rtc0/since_epoch"
+#endif
+
 #define CACHE_MS 5000      /* a child that reads or writes the setting */
 
 /* Exit code of the menu: this plus the system (0: One UI, n: slot n - 1), plus 4
@@ -439,7 +443,7 @@ static void umount_fs(const char *dir, int fd)
 static long long rtc_now(void)
 {
     char buf[32], *end;
-    if (read_file(SYS "/class/rtc/rtc0/since_epoch", buf, sizeof(buf)) <= 0)
+    if (read_file(SYS RTC, buf, sizeof(buf)) <= 0)
         return -1;
     long long t = strtoll(buf, &end, 10);
     return end != buf && *end == '\n' ? t : -1;
@@ -447,19 +451,26 @@ static long long rtc_now(void)
 
 static int mount_cache(int rw)
 {
-#ifdef FAULT_CACHE
-    for (;;)
-        pause();
-#endif
     if (make_node("cache", CBLK) < 0 || unshare(CLONE_NEWNS) < 0)
         return -1;
-    return mount_fs(CBLK, CACHE, rw);
+    int fd = mount_fs(CBLK, CACHE, rw);
+#ifdef FAULT_CACHE
+    signal(SIGALRM, SIG_IGN);
+    while (rw >= FAULT_CACHE)
+        pause();
+#endif
+    return fd;
 }
 
 /* Writes the setting. */
 static int save(void)
 {
     int fd, r;
+#ifdef FAULT_SAVE
+    return 1;
+#endif
+    if (setting.trying)
+        setting.since = rtc_now();
     if ((fd = mount_cache(1)) < 0)
         return 1;
     r = setting_write(fd, &setting);
@@ -517,7 +528,7 @@ static int settle(int sys, int new_def, int timed_out)
         return sys;
     setting.def = new_def < 0 ? sys : new_def;
     setting.trying = trying;
-    setting.since = trying ? rtc_now() : 0;
+    setting.since = 0;
     if (supervise(save, CACHE_MS) == EXIT_SETTING)
         return sys;
     say("the setting is not saved");

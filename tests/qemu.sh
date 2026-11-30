@@ -15,7 +15,10 @@ podman run --rm -v "$root:/w:z" -w /w/src "$img" bash -euc '
     make -s CPPFLAGS="$d -DFAULT_SEGV" OUT=../out/qemu/bootmenu-segv
     make -s CPPFLAGS="$d -DFAULT_PID1" OUT=../out/qemu/bootmenu-pid1
     make -s CPPFLAGS="$d -DFAULT_POWER" OUT=../out/qemu/bootmenu-power
-    make -s CPPFLAGS="$d -DFAULT_CACHE" OUT=../out/qemu/bootmenu-cache
+    make -s CPPFLAGS="$d -DFAULT_CACHE=0" OUT=../out/qemu/bootmenu-cache
+    make -s CPPFLAGS="$d -DFAULT_CACHE=1" OUT=../out/qemu/bootmenu-cache-write
+    make -s CPPFLAGS="$d -DFAULT_SAVE" OUT=../out/qemu/bootmenu-save
+    make -s CPPFLAGS="$d -DRTC=\\\"/none\\\"" OUT=../out/qemu/bootmenu-rtc
     arm-linux-gnueabi-gcc -O1 -Wall -Wextra -static -s -o ../out/qemu/stub ../tests/stub.c'
 cp "$root/out/Image" "$root/out/qemu/Image"
 python3 -I "$root/tests/qemu.py" "$root/out/qemu" "$tmp"

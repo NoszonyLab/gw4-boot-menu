@@ -536,7 +536,10 @@ open(img, 'wb').write(copy)
 after('power loss before arming, on later', T + HOUR, 9, True, img=img)
 
 # not usable
-for name, c in (('empty', b''), ('damaged', d[:20] + b'#' + d[21:]), ('cut', d[:30]), ('zeros', bytes(len(d)))):
+for name, c in (('empty', b''), ('damaged', d[:20] + b'#' + d[21:]), ('cut', d[:30]), ('zeros', bytes(len(d))),
+                ('torn', line('oneui', 'set', 0)[:33] + line('asteroid', 'trying', T)[33:]),
+                ('torn the other way', line('asteroid', 'trying', T)[:33] + line('oneui', 'set', 0)[33:]),
+                ('with the checksum of another', line('asteroid', 'set', T)[:-9] + line('oneui', 'set', 0)[-9:])):
     img = after(f'setting {name}', T, 7, False, 'setting lost' if c else 'ok', cache=c)
     check(f'setting {name}: left alone', setting(img) == c, None)
 img = disk({k: v for k, v in BASE.items() if not k.startswith('asteroid/')}, cache=d)
@@ -562,7 +565,22 @@ img = disk(BASE, cache=d)
 before = digest(img)
 r = boot('bootmenu-cache', img, rtc=T)
 one_ui('cache hangs', r, img, before)
-check('cache hangs: ' + why(r), why(r) == 'cannot read', r)
+check('cache hangs: ' + why(r), why(r) == 'cannot read' and no_start(r), r)
+noted = line('asteroid', 'trying', T)
+for prog, what, c, rtc, note, left in (
+        ('bootmenu-cache-write', 'cache hangs at the write, start', d, T, 'ok', d),
+        ('bootmenu-cache-write', 'cache hangs at the write, verdict', noted, T + HOUR, 'cannot read', noted),
+        ('bootmenu-save', 'write fails, start', d, T, 'ok', d),
+        ('bootmenu-save', 'write fails, good verdict', noted, T + HOUR, 'cannot save', noted),
+        ('bootmenu-save', 'write fails, bad verdict', noted, T + 60, 'cannot save', noted),
+        ('bootmenu-rtc', 'no RTC, start', d, T, 'ok', d),
+        ('bootmenu-rtc', 'no RTC, verdict', noted, T + HOUR, 'start failed', d)):
+    img = disk(BASE, cache=c)
+    r = boot(prog, img, rtc=rtc, cmdline=f'{REASON}7')
+    handed_over(what, r)
+    check(f'{what}: One UI ({why(r)})', why(r) == note and r.meta['install_status'].startswith("'disabled'") and setting(img) == left, r)
+img = disk(BASE, cache=d)
+before = digest(img)
 for prog, what in (('bootmenu-hang', 'child hangs'), ('bootmenu-segv', 'child crashes'), ('bootmenu-pid1', 'PID 1 crashes')):
     one_ui(f'default AsteroidOS, {what}', boot(prog, img, rtc=T), img, before)
 one_ui('default AsteroidOS, no keys', boot('bootmenu', img, rtc=T, keyboard=False), img, before)
