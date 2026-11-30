@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "setting.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 
 #define FILE_NAME "bootmenu"
 #define LEN 66
+_Static_assert(LEN <= 512, "one sector");
 
 #define GOOD_AFTER 180        /* the hardware watchdog bites after 80 s */
 #define GOOD_AFTER_CRASH 1800 /* a crash that late is not a failed start */
@@ -50,20 +52,22 @@ static int format(char line[LEN + 1], const struct setting *s)
 
 int setting_read(int dir, struct setting *s)
 {
-    char got[LEN + 1], want[LEN + 1], def[16], state[16];
+    static _Alignas(4096) char got[4096];
+    char want[LEN + 1], def[16], state[16];
     struct stat st;
 
     *s = (struct setting){0};
     if (fstatat(dir, FILE_NAME, &st, AT_SYMLINK_NOFOLLOW) < 0)
-        return 0;
+        return errno == ENOENT ? 0 : -1;
     if (!S_ISREG(st.st_mode))
         return -1;
     if (st.st_size == 0)
         return 0; /* created, but never written */
-    int fd = openat(dir, FILE_NAME, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = openat(dir, FILE_NAME, O_RDONLY | O_DIRECT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return -1;
-    ssize_t n = st.st_size == LEN ? pread(fd, got, LEN, 0) : -1;
+    /* past the page cache: setting_write() checks with it what it wrote */
+    ssize_t n = st.st_size == LEN ? pread(fd, got, sizeof(got), 0) : -1;
     close(fd);
     if (n != LEN)
         return -1;

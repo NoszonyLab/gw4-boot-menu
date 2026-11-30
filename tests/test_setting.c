@@ -107,8 +107,22 @@ int main(int argc, char **argv)
                 memcpy(b + n, line[i] + n, len - n);
                 raw(b, len);
                 int r = reads(&s);
-                assert(r == -1 || (r == 1 && (same(s, all[i]) || same(s, all[j]))));
+                if (!memcmp(b, line[i], len))
+                    assert(r == 1 && same(s, all[i]));
+                else if (!memcmp(b, line[j], len))
+                    assert(r == 1 && same(s, all[j]));
+                else
+                    assert(r == -1);
             }
+
+    /* the checksum of another line */
+    for (int i = 0; i < N; i++)
+        for (int j = 0; j < N; j++) {
+            memcpy(b, line[i], len - 9);
+            memcpy(b + len - 9, line[j] + len - 9, 9);
+            raw(b, len);
+            assert(reads(&s) == (i == j ? 1 : -1));
+        }
 
     raw("garbage that is longer than the line of the setting, so that the rest has to be cut off", 87);
     assert(reads(&s) == -1 && setting_write(dir, &all[3]) == 0 && reads(&s) == 1 && same(s, all[3]));
