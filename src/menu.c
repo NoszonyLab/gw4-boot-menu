@@ -154,14 +154,6 @@ int menu_run(struct menu *m)
     if (until > cap)
         until = cap;
     while (!done) {
-        if (down && now_ms() >= held) {
-            m->def = m->fallback = m->new_def = sel;
-            down = 0;
-            until = now_ms() + m->idle_ms;
-            if (until > cap)
-                until = cap;
-            dirty = 1;
-        }
         long left = until - now_ms();
         long step = left * 60 / m->idle_ms;
         if (left <= 0) {
@@ -210,6 +202,14 @@ int menu_run(struct menu *m)
         }
         if (r < 0)
             usleep(50000);
+        if (down && !done && now_ms() >= held) { /* after a release that was waiting */
+            m->def = m->fallback = m->new_def = sel;
+            down = 0;
+            until = now_ms() + m->idle_ms;
+            if (until > cap)
+                until = cap;
+            dirty = 1;
+        }
     }
     farewell(m, sel);
     return sel;

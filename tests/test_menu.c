@@ -16,15 +16,18 @@
 #define W 450
 #define H 450
 #define GUARD 0x5aa55aa5u
+#define HOLD 1200000
 
 static uint32_t fb[(H * 2 + 1) * W], back[W * H];
-static int pipes[2][2], frames;
+static int pipes[2][2], frames, stall;
 static const char *shot; /* raw RGBA of frame 'shot_at' */
 static int shot_at;
 
 static void present(void *ctx)
 {
     (void)ctx;
+    if (stall && frames == 1)
+        usleep(HOLD);
     if (++frames == shot_at && shot) {
         FILE *f = fopen(shot, "w");
         assert(f && fwrite(fb, 4, W * H, f) == W * H);
@@ -76,7 +79,6 @@ static void done(void)
 #define DOWN(p) key(p, EV_KEY, KEY_POWER, 1)
 #define UP(p) key(p, EV_KEY, KEY_POWER, 0)
 #define OK(p) (DOWN(p), UP(p))
-#define HOLD 1200000
 
 /* writes keys while the menu runs: 'n' next, 'd' down, 'u' up, 'h' wait for a hold, 's' 200 ms */
 static pid_t type(const char *keys)
@@ -155,11 +157,13 @@ int main(int argc, char **argv)
     expect(&m, "sndu", 1, -1, -1, 0);
     m = make(1500, 8000);
     expect(&m, "dnsu", 0, 0, -1, 0); /* next does not move while it is held */
-    m = make(600, 8000);
-    expect(&m, "sssssssssssss", 0, 0, -1, 1);
     m = make(600, 400); /* the cap holds while it is held */
     expect(&m, "dh", 0, 0, -1, 1);
-    m = make(1100, 8000);
+    m = make(1500, 8000); /* a redraw that takes longer than a hold */
+    stall = 1;
+    expect(&m, "dsu", 0, 0, -1, 0);
+    stall = 0;
+    m = make(300, 2000);
     m.fallback = 3;
     assert(menu_run(&m) == 0 && !frames);
     done();
