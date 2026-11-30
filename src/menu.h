@@ -14,6 +14,7 @@
 
 #define MENU_MAX 4
 #define MENU_FDS 8
+#define MENU_HOLD_MS 1000              /* upper key: this long sets the default */
 
 struct menu {
     uint32_t *fb;      /* visible page, R G B A in memory order */
@@ -25,12 +26,18 @@ struct menu {
     struct pollfd in[MENU_FDS];
     int nin;
 
-    const char *label[MENU_MAX]; /* label[0] is the default */
+    const char *label[MENU_MAX];
     int n;
+    int def;           /* the entry with the mark, -1: none */
+    int fallback;      /* the entry after a timeout */
+    const char *note;  /* in place of the countdown until a key is pressed, or NULL */
     int idle_ms, cap_ms;
+
+    int new_def;       /* result: the entry that was made the default, -1: none */
+    int timed_out;     /* result */
 };
 
-/* Index of the chosen entry; 0 after a timeout. */
+/* Index of the chosen entry, or the fallback after a timeout. */
 int menu_run(struct menu *m);
 
 #endif

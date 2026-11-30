@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * The upper key confirms, the lower key moves. Without a
- * key for idle_ms, or cap_ms after the start, entry 0 is taken whatever is
- * highlighted.
+ * The upper key confirms when it is released, or makes the highlighted entry the
+ * default when it is held. The lower key moves. Without a key for idle_ms, or cap_ms
+ * after the start, the fallback is taken whatever is highlighted.
  */
 #include "menu.h"
 
@@ -118,8 +118,15 @@ static void draw(struct menu *m, int sel, long left)
     for (int i = 0; i < m->n; i++, y += rh + gap) {
         pill(m, (m->w - rw) / 2, y, rw, rh, i == sel ? ACCENT : DARK);
         centered(m, y + (rh - FONT_H) / 2, m->label[i], WHITE);
+        if (i == m->def)
+            disc(m, (m->w - rw) / 2 + 16, y + rh / 2, 5, WHITE);
     }
-    snprintf(line, sizeof(line), "%s in %ld s", m->label[0], left <= 0 ? 0 : (left + 999) / 1000);
+    const char *name = m->label[m->fallback], *more = strstr(name, " (");
+    if (m->note)
+        snprintf(line, sizeof(line), "%s", m->note);
+    else /* there is no room for what is in brackets */
+        snprintf(line, sizeof(line), "%.*s %ld s", (int)(more ? (size_t)(more - name) : strlen(name)), name,
+                 left <= 0 ? 0 : (left + 999) / 1000);
     centered(m, m->h / 2 + 152, line, GREY);
     show(m);
 }
@@ -137,18 +144,28 @@ static void farewell(struct menu *m, int sel)
 int menu_run(struct menu *m)
 {
     const long start = now_ms(), cap = start + m->cap_ms;
-    long until = start + m->idle_ms, drawn = -1;
-    int sel = 0, dirty = 1, done = 0;
+    long until = start + m->idle_ms, drawn = -1, held = 0;
+    int sel = m->fallback, dirty = 1, done = 0, down = 0;
 
-    if (m->n < 1 || m->n > MENU_MAX || m->nin > MENU_FDS)
+    m->new_def = -1;
+    m->timed_out = 1;
+    if (m->n < 1 || m->n > MENU_MAX || m->nin > MENU_FDS || sel < 0 || sel >= m->n)
         return 0;
     if (until > cap)
         until = cap;
     while (!done) {
+        if (down && now_ms() >= held) {
+            m->def = m->fallback = m->new_def = sel;
+            down = 0;
+            until = now_ms() + m->idle_ms;
+            if (until > cap)
+                until = cap;
+            dirty = 1;
+        }
         long left = until - now_ms();
         long step = left * 60 / m->idle_ms;
         if (left <= 0) {
-            sel = 0;
+            sel = m->fallback;
             break;
         }
         if (dirty || step / 3 != drawn) { /* redraw four times a second */
@@ -168,16 +185,26 @@ int menu_run(struct menu *m)
                 continue;
             }
             for (; got == sizeof(ev) && !done; got = read(m->in[i].fd, &ev, sizeof(ev))) {
-                if (ev.type != EV_KEY || ev.value != 1)
+                if (ev.type != EV_KEY || ev.value < 0 || ev.value > 1 ||
+                    (ev.code != MENU_KEY_OK && ev.code != MENU_KEY_NEXT))
                     continue;
-                if (ev.code == MENU_KEY_OK) {
-                    done = 1;
-                } else if (ev.code == MENU_KEY_NEXT) {
+                if (ev.code == MENU_KEY_OK && !ev.value) {
+                    done = down;
+                    m->timed_out = !down;
+                    continue;
+                }
+                if (!ev.value || (ev.code == MENU_KEY_NEXT && down))
+                    continue;
+                until = now_ms() + m->idle_ms;
+                if (until > cap)
+                    until = cap;
+                m->note = NULL;
+                dirty = 1;
+                if (ev.code == MENU_KEY_NEXT) {
                     sel = (sel + 1) % m->n;
-                    until = now_ms() + m->idle_ms;
-                    if (until > cap)
-                        until = cap;
-                    dirty = 1;
+                } else {
+                    down = 1;
+                    held = now_ms() + MENU_HOLD_MS;
                 }
             }
         }

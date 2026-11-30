@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import time
+import zlib
 
 OUT, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 KERNEL = os.path.join(OUT, 'Image')
@@ -57,10 +58,33 @@ def ramdisk(program, extra=()):
     return path
 
 
-# ---------- disk with a metadata partition ----------
+# ---------- disk with a metadata and a cache partition ----------
 
-def disk(files, name='disk', edit=(), parts=('metadata',)):
-    """files: content by name below /gsi/dsu; edit: debugfs -w commands"""
+def line(system, state, since):
+    s = f'gw4-boot-menu 1 {system:10} {state:8} {since:020} '.encode()
+    return s + b'%08x\n' % zlib.crc32(s)
+
+
+def cache_fs(setting, edit=(), full=False):
+    tree, fs = f'{WORK}/ctree', f'{WORK}/cfs'
+    shutil.rmtree(tree, ignore_errors=True)
+    os.makedirs(f'{tree}/wifi-adb')
+    open(f'{tree}/wifi-adb/ap-id', 'w').write('1234')
+    if setting is not None:
+        open(f'{tree}/bootmenu', 'wb').write(setting)
+    if os.path.exists(fs):
+        os.remove(fs)
+    run(tool('mke2fs'), '-q', '-F', '-t', 'ext4', '-m', '0', '-d', tree, '-E', 'root_owner=0:0', fs, '16M')
+    if full:
+        open(f'{WORK}/big', 'wb').write(b'x' * (20 << 20))
+        debugfs(fs, [f'write {WORK}/big big'])
+        assert 'Free blocks:              0\n' in run(tool('debugfs'), '-R', 'stats', fs)
+    debugfs(fs, edit)
+    return fs
+
+
+def disk(files, name='disk', edit=(), parts=('metadata', 'cache'), cache=None, cache_edit=(), full=False):
+    """files: content by name below /gsi/dsu; cache: the setting; edit: debugfs -w commands"""
     tree = f'{WORK}/tree'
     shutil.rmtree(tree, ignore_errors=True)
     os.makedirs(f'{tree}/vold')
@@ -81,7 +105,8 @@ def disk(files, name='disk', edit=(), parts=('metadata',)):
         open(lf, 'wb').write(label.encode() + b'\0')
         cmds.append(f'ea_set -f {lf} {DSU}/{k} security.selinux')
     debugfs(fs, cmds + list(edit))
-    size = 64 << 20
+    cfs = cache_fs(cache, cache_edit, full)
+    size = 80 << 20
     with open(path, 'wb') as f:
         f.truncate(size)
     args = [tool('sgdisk'), '-o']
@@ -91,7 +116,7 @@ def disk(files, name='disk', edit=(), parts=('metadata',)):
     with open(path, 'r+b') as f:
         for i in range(1, len(parts) + 1):
             f.seek(i * 20 << 20)
-            f.write(open(fs, 'rb').read())
+            f.write(open(cfs if parts[i - 1] == 'cache' else fs, 'rb').read())
     return path
 
 
@@ -101,9 +126,33 @@ def debugfs(fs, cmds):
     run(tool('debugfs'), '-w', '-f', script, fs)
 
 
-def poke(path, offset, data):
+def part(path, n):
+    out = f'{WORK}/part'
+    with open(path, 'rb') as f, open(out, 'wb') as g:
+        f.seek(n * 20 << 20)
+        g.write(f.read(16 << 20))
+    return out
+
+
+def consume(path):
+    """what first-stage init does to install_status on the way into DSU"""
+    fs = part(path, 1)
+    open(f'{WORK}/disabled', 'w').write('disabled')
+    debugfs(fs, [f'rm {DSU}/install_status', f'write {WORK}/disabled {DSU}/install_status'])
+    poke(path, 0, open(fs, 'rb').read())
+
+
+def setting(path):
+    out = f'{WORK}/setting'
+    if os.path.exists(out):
+        os.remove(out)
+    run(tool('debugfs'), '-R', f'dump bootmenu {out}', part(path, 2))
+    return open(out, 'rb').read() if os.path.exists(out) else None
+
+
+def poke(path, offset, data, n=1):
     with open(path, 'r+b') as f:
-        f.seek((20 << 20) + offset)
+        f.seek((n * 20 << 20) + offset)
         f.write(data)
 
 
@@ -147,16 +196,17 @@ class Qmp:
         except (OSError, ValueError):
             return None  # the machine is off
 
-    def key(self, code):
-        self.cmd('send-key', keys=[{'type': 'qcode', 'data': code}])
+    def key(self, code, hold=100):
+        self.cmd('send-key', **{'keys': [{'type': 'qcode', 'data': code}], 'hold-time': hold})
 
 
 class Result:
     pass
 
 
-def boot(program, image=None, keys=(), cmdline='', gpu=True, keyboard=True, extra=(), shot=None, limit=120):
-    """keys: (seconds after the menu is visible, qcode)"""
+def boot(program, image=None, keys=(), cmdline='', gpu=True, keyboard=True, extra=(), shot=None, limit=120,
+         rtc=0):
+    """keys: (seconds after the menu is visible, qcode, milliseconds if it is held)"""
     sock = f'{WORK}/qmp'
     if os.path.exists(sock):
         os.remove(sock)
@@ -167,6 +217,8 @@ def boot(program, image=None, keys=(), cmdline='', gpu=True, keyboard=True, extr
            '-display', 'none', '-no-reboot', '-serial', 'stdio', '-kernel', KERNEL, '-initrd',
            ramdisk(program, extra), '-qmp', f'unix:{sock},server,nowait', '-append',
            f'console=ttyAMA0 root=/dev/ram0 ignore_loglevel panic=1 {cmdline} tail=1 -- extra']
+    if rtc:
+        cmd += ['-rtc', 'base=' + time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(rtc))]
     if image:
         cmd += ['-drive', f'if=none,id=d,format=raw,file={image}', '-device', 'virtio-blk-pci,drive=d']
     if gpu:
@@ -182,9 +234,9 @@ def boot(program, image=None, keys=(), cmdline='', gpu=True, keyboard=True, extr
                 break
             time.sleep(0.3)
         seen = time.time()
-        for after, code in keys:
+        for after, *key in keys:
             time.sleep(max(0, seen + after - time.time()))
-            qmp.key(code)
+            qmp.key(*key)
         if shot:
             time.sleep(0.4)
             qmp.cmd('human-monitor-command', **{'command-line': f'screendump {WORK}/shot.ppm'})
@@ -226,7 +278,7 @@ def check(name, cond, r):
     global tests
     tests += 1
     if not cond:
-        print(r.text[-6000:])
+        print(r.text[-6000:] if r else "")
         sys.exit(f'FAILED: {name}')
     print(f'ok: {name}')
 
@@ -267,7 +319,7 @@ d = digest(img)
 r = boot('bootmenu', img, shot=f'{OUT}/qemu-menu.ppm')
 one_ui('timeout', r, img, d)
 t = float(r.menu[-1][0]) - r.run
-check(f'timeout: menu ended {t:.1f} s after /init started: {r.menu[-1][1]}', r.menu[-1][1] == 'menu ended with 64' and 5 <= t < 9, r)
+check(f'timeout: menu ended {t:.1f} s after /init started: {r.menu[-1][1]}', r.menu[-1][1] == 'menu ended with 80' and 5 <= t < 9, r)
 
 r = boot('bootmenu', img, keys=[(0.3, 'f1'), (0.8, 'f1'), (1.2, 'f1'), (1.8, 'power')])
 one_ui('One UI chosen', r, img, d)
@@ -287,17 +339,14 @@ for slot, presses in (('dsu', 1), ('asteroid', 2)):
         handed_over(name, r)
         want = dict(ARMED, active=f"'{slot}' 100664 0:0")
         check(f'{name}: armed', r.menu[-1][1] == f'slot {slot} armed' and r.meta == want, r)
-        part = f'{WORK}/part'
-        with open(img, 'rb') as f, open(part, 'wb') as g:
-            f.seek(20 << 20)
-            g.write(f.read(16 << 20))
-        out = run(tool('debugfs'), '-R', 'stats', part)
+        fs = part(img, 1)
+        out = run(tool('debugfs'), '-R', 'stats', fs)
         check(f'{name}: file system clean', 'Filesystem state:         clean' in out and 'needs_recovery' not in out, r)
         for f, label in LABELS.items():
-            out = run(tool('debugfs'), '-R', f'ea_get {DSU}/{f} security.selinux', part)
+            out = run(tool('debugfs'), '-R', f'ea_get {DSU}/{f} security.selinux', fs)
             check(f'{name}: label of {f}', f'"{label}\\000"' in out, r)
-        check(f'{name}: nothing else on the partition changed', contents(part, ('install_status', 'active', 'one_shot_boot')) == content, r)
-        fsck = subprocess.run([tool('e2fsck'), '-fn', part], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        check(f'{name}: nothing else on the partition changed', contents(fs, ('install_status', 'active', 'one_shot_boot')) == content, r)
+        fsck = subprocess.run([tool('e2fsck'), '-fn', fs], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         check(f'{name}: e2fsck -fn finds nothing', fsck.returncode == 0, r)
         d = digest(img)
         r = boot('bootmenu', img)
@@ -369,5 +418,174 @@ poke(img, 1024 + 56, b'\0\0')      # s_magic
 d = digest(img)
 one_ui_r = boot('bootmenu', img)
 check('not ext4: handover', [l for l in one_ui_r.state if not l.startswith('meta')] == baseline.state and digest(img) == d, one_ui_r)
+
+# ---------- the default ----------
+
+T = 1796047359
+REASON = 'sec_debug_reset_reason.reset_reason='
+HOUR = 3600
+
+
+def started(r, slot):
+    return r.menu[-1][1] == f'slot {slot} armed' and r.meta['active'].startswith(f"'{slot}'") and r.meta['install_status'].startswith("'0'")
+
+
+def no_start(r):
+    return r.menu[-1][1].startswith('menu ended with ') and r.meta['install_status'].startswith("'disabled'")
+
+
+def why(r):
+    return [m[1].split(', ', 1)[1] for m in r.menu if m[1].startswith('default ')][0]
+
+
+def after(name, rtc, reason, start, note='ok', cache=None, img=None, program='bootmenu', **kw):
+    """a boot without keys; start: does the default start?"""
+    img = img or disk(BASE, cache=line('asteroid', 'trying', T) if cache is None else cache)
+    cmdline = reason if isinstance(reason, str) else f'{REASON}{reason} sec_reset.reset_reason={reason}'
+    r = boot(program, img, rtc=rtc, cmdline=cmdline, **kw)
+    handed_over(name, r)
+    check(f'{name}: {"AsteroidOS" if start else "One UI"} ({why(r)})',
+          (started(r, 'asteroid') if start else no_start(r)) and why(r) == note, r)
+    s = setting(img)
+    if start:
+        since = int(s.split()[4])
+        check(f'{name}: the start is noted', s == line('asteroid', 'trying', since) and 0 <= since - rtc < 60, r)
+    fsck = subprocess.run([tool('e2fsck'), '-fn', part(img, 2)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    check(f'{name}: e2fsck -fn finds nothing on cache', fsck.returncode == 0, r)
+    check(f'{name}: the rest of cache is as before', contents(part(img, 2), ('bootmenu', 'big')) ==
+          {'wifi-adb/ap-id': b'1234', './': b'', 'wifi-adb/': b'', 'lost+found/': b''}, r)
+    return img
+
+
+def failed(img, name):
+    check(f'{name}: the default is still set', setting(img) == line('asteroid', 'set', T), None)
+
+
+# chosen on the watch
+NEXT2 = [(0.3, 'f1'), (0.8, 'f1')]
+img = disk(BASE)
+r = boot('bootmenu', img, keys=NEXT2 + [(1.2, 'power', 1500)], rtc=T)
+handed_over('default set', r)
+s = setting(img)
+check('default set: and started after the timeout', started(r, 'asteroid') and s.split()[2:4] == [b'asteroid', b'trying'], r)
+img = disk(BASE)
+r = boot('bootmenu', img, keys=NEXT2 + [(1.2, 'power', 1500), (3.2, 'f1'), (3.7, 'power')], rtc=T)
+one_ui('default set, One UI chosen', r)
+check('default set, One UI chosen: saved', no_start(r) and setting(img) == line('asteroid', 'set', 0), r)
+r = boot('bootmenu', img, keys=[(0.3, 'f1'), (0.8, 'power', 1500), (2.8, 'f1'), (3.3, 'power')], rtc=T)
+handed_over('default changed to One UI, Pixel chosen', r)
+check('default changed to One UI, Pixel chosen: both', started(r, 'dsu') and setting(img) == line('oneui', 'set', 0), r)
+d = line('asteroid', 'set', T)
+img = disk(BASE, cache=d)
+before = digest(img)
+r = boot('bootmenu', img, keys=[(0.3, 'f1'), (0.8, 'power')], rtc=T)
+one_ui('default AsteroidOS, One UI chosen', r, img, before)
+r = boot('bootmenu', img, keys=[(0.3, 'f1'), (0.8, 'f1'), (1.3, 'power')], rtc=T)
+handed_over('default AsteroidOS, Pixel chosen', r)
+check('default AsteroidOS, Pixel chosen: setting untouched', started(r, 'dsu') and setting(img) == d, r)
+img = disk(BASE, cache=d)
+r = boot('bootmenu', img, keys=[(0.3, 'power')], rtc=T)
+handed_over('default AsteroidOS, confirmed', r)
+check('default AsteroidOS, confirmed: setting untouched', started(r, 'asteroid') and setting(img) == d, r)
+
+# what the next boot makes of a start
+after('default, no start before', T, 9, True, cache=d)
+for name, rtc, reason in (('restart after 10 min', T + 600, 7), ('keys held after 10 min', T + 600, 13),
+                          ('panic after 5 h', T + 5 * HOUR, 4), ('battery died, off for 8 h', T + 8 * HOUR, 9),
+                          ('look-alike tokens around it', T + 600, f'sec_reset.reset_reason=4 x{REASON}4 {REASON}7 {REASON[:-1]}_x=4')):
+    after(name, rtc, reason, True)
+for name, rtc, reason in (('restart after 1 min', T + 60, 7), ('panic after 5 min', T + 300, 4),
+                          ('watchdog after 100 s', T + 100, 3), ('panic after 29 min', T + 1740, 4),
+                          ('RTC lost', 946684800, 9), ('RTC back', T - 100, 7),
+                          ('only look-alike tokens', T + 600, 'sec_reset.reset_reason=7'),
+                          ('duplicate token', T + 600, f'{REASON}7 {REASON}7'),
+                          ('two different tokens', T + 600, f'{REASON}4 {REASON}7')):
+    img = after(name, rtc, reason, False, 'start failed')
+    failed(img, name)
+
+img = disk(BASE, cache=line('asteroid', 'trying', T))
+before = digest(img)
+r = boot('bootmenu', img, rtc=T + HOUR, cmdline=f'androidboot.mode=charger {REASON}9')
+check('battery died, charging boot: no menu, nothing written', r.menu[-1][1] == 'not a normal boot' and digest(img) == before, r)
+after('battery died, charging boot, power on', T + 2 * HOUR, 7, True, img=img)
+
+# a default that never comes up: One UI after every try
+img = disk(BASE, cache=d)
+now = T
+for i in range(2):
+    after(f'never comes up, try {i + 1}', now, 7, True, img=img)
+    consume(img)
+    now += 30
+    after(f'never comes up, after try {i + 1}', now, 7 if i else 3, False, 'start failed', img=img)
+    now += HOUR
+
+# the clock is set during a start that fails: believed once, the next one is judged by the new clock
+img = disk(BASE, cache=line('asteroid', 'trying', T))
+after('clock set forward, failed start', T + 400 * 24 * HOUR, 7, True, img=img)
+consume(img)
+after('clock set forward, next failed start', T + 400 * 24 * HOUR + 60, 7, False, 'start failed', img=img)
+
+# power loss between the note and the arming
+img = disk(BASE, cache=d)
+r = boot('bootmenu-power', img, rtc=T)
+check('power loss before arming: One UI next', setting(img).split()[3] == b'trying' and not r.stub and
+      b'disabled' in contents(part(img, 1), ())['gsi/dsu/install_status'], r)
+copy = open(img, 'rb').read()
+after('power loss before arming, on at once', T + 20, 9, False, 'start failed', img=img)
+open(img, 'wb').write(copy)
+after('power loss before arming, on later', T + HOUR, 9, True, img=img)
+
+# not usable
+for name, c in (('empty', b''), ('damaged', d[:20] + b'#' + d[21:]), ('cut', d[:30]), ('zeros', bytes(len(d)))):
+    img = after(f'setting {name}', T, 7, False, 'setting lost' if c else 'ok', cache=c)
+    check(f'setting {name}: left alone', setting(img) == c, None)
+img = disk({k: v for k, v in BASE.items() if not k.startswith('asteroid/')}, cache=d)
+before = digest(img)
+r = boot('bootmenu', img, rtc=T)
+one_ui('default slot removed', r, img, before)
+check('default slot removed: ' + why(r), why(r) == 'not installed' and no_start(r), r)
+img = disk({k: v for k, v in BASE.items() if not k.startswith('asteroid/')}, cache=line('asteroid', 'trying', T))
+r = boot('bootmenu', img, rtc=T + HOUR, cmdline=f'{REASON}7')
+one_ui('default slot removed after a start', r)
+check('default slot removed after a start: ' + why(r), why(r) == 'not installed' and no_start(r) and setting(img) == d, r)
+for name, parts, hurt in (('no cache', ('metadata',), None), ('two caches', ('metadata', 'cache', 'cache'), None),
+                          ('cache with errors', ('metadata', 'cache'), (58, b'\x03\x00')),
+                          ('cache not ext4', ('metadata', 'cache'), (56, b'\0\0'))):
+    img = disk(BASE, cache=d, parts=parts)
+    if hurt:
+        poke(img, 1024 + hurt[0], hurt[1], 2)
+    before = digest(img)
+    r = boot('bootmenu', img, rtc=T)
+    one_ui(name, r, img, before)
+    check(f'{name}: {why(r)}', why(r) == 'cannot read' and no_start(r), r)
+img = disk(BASE, cache=d)
+before = digest(img)
+r = boot('bootmenu-cache', img, rtc=T)
+one_ui('cache hangs', r, img, before)
+check('cache hangs: ' + why(r), why(r) == 'cannot read', r)
+for prog, what in (('bootmenu-hang', 'child hangs'), ('bootmenu-segv', 'child crashes'), ('bootmenu-pid1', 'PID 1 crashes')):
+    one_ui(f'default AsteroidOS, {what}', boot(prog, img, rtc=T), img, before)
+one_ui('default AsteroidOS, no keys', boot('bootmenu', img, rtc=T, keyboard=False), img, before)
+one_ui('default AsteroidOS, no display', boot('bootmenu', img, rtc=T, gpu=False), img, before)
+img = disk(dict(BASE, install_status='ok'), cache=line('asteroid', 'trying', T))
+before = digest(img)
+one_ui('DSU armed already, start noted', boot('bootmenu', img, rtc=T), img, before)
+
+# dirty journal: the setting is in there
+open(block, 'wb').write(line('asteroid', 'trying', T).ljust(1024, b'\0'))
+where = run(tool('debugfs'), '-R', 'blocks bootmenu', cache_fs(line('oneui', 'set', 0))).split()[-1]
+for name, rtc, start in (('good start', T + HOUR, True), ('failed start', T + 60, False)):
+    img = disk(BASE, cache=line('oneui', 'set', 0), cache_edit=['jo', f'jw -b {where} {block}', 'jc', 'feature needs_recovery'])
+    after(f'dirty journal on cache, {name}', rtc, 7, start, 'ok' if start else 'start failed', img=img)
+
+# full: an existing setting is rewritten in place, a new one is not possible
+for name, rtc, start in (('good start', T + HOUR, True), ('failed start', T + 60, False)):
+    img = disk(BASE, cache=line('asteroid', 'trying', T), full=True)
+    after(f'cache full, {name}', rtc, 7, start, 'ok' if start else 'start failed', img=img)
+img = disk(BASE, full=True)
+r = boot('bootmenu', img, keys=NEXT2 + [(1.2, 'power', 1500)], rtc=T)
+one_ui('cache full, default set', r)
+check('cache full, default set: One UI', r.menu[-1][1] == 'the setting is not saved' and not setting(img), r)
+after('cache full, next boot', T + HOUR, 7, False, 'ok', img=img)
 
 print(f'qemu: {tests} checks ok')

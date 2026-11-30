@@ -49,7 +49,7 @@ static struct menu make(int idle, int cap)
 {
     struct menu m = {.fb = fb, .back = back, .w = W, .h = H, .stride = W, .present = present,
                      .label = {"One UI", "Pixel (Wear OS)", "AsteroidOS"}, .n = 3,
-                     .idle_ms = idle, .cap_ms = cap};
+                     .def = 0, .fallback = 0, .idle_ms = idle, .cap_ms = cap};
     for (int i = 0; i < 2; i++) {
         assert(!pipe2(pipes[i], O_NONBLOCK));
         m.in[i].fd = pipes[i][0];
@@ -73,7 +73,41 @@ static void done(void)
 }
 
 #define NEXT(p) key(p, EV_KEY, KEY_APPSELECT, 1)
-#define OK(p) key(p, EV_KEY, KEY_POWER, 1)
+#define DOWN(p) key(p, EV_KEY, KEY_POWER, 1)
+#define UP(p) key(p, EV_KEY, KEY_POWER, 0)
+#define OK(p) (DOWN(p), UP(p))
+#define HOLD 1200000
+
+/* writes keys while the menu runs: 'n' next, 'd' down, 'u' up, 'h' wait for a hold, 's' 200 ms */
+static pid_t type(const char *keys)
+{
+    pid_t p = fork();
+    if (p)
+        return p;
+    for (; *keys; keys++) {
+        if (*keys == 'n')
+            NEXT(0);
+        else if (*keys == 'd')
+            DOWN(0);
+        else if (*keys == 'u')
+            UP(0);
+        else
+            usleep(*keys == 'h' ? HOLD : 200000);
+    }
+    _exit(0);
+}
+
+static void expect(struct menu *m, const char *keys, int sel, int def, int new_def, int timed_out)
+{
+    pid_t p = type(keys);
+    int r = menu_run(m);
+    if (r != sel || m->def != def || m->new_def != new_def || m->timed_out != timed_out) {
+        printf("'%s': %d %d %d %d\n", keys, r, m->def, m->new_def, m->timed_out);
+        abort();
+    }
+    kill(p, 9);
+    done();
+}
 
 int main(int argc, char **argv)
 {
@@ -84,9 +118,50 @@ int main(int argc, char **argv)
 
     m = make(300, 2000); /* timeout */
     t = ms();
-    assert(menu_run(&m) == 0);
+    assert(menu_run(&m) == 0 && m.timed_out && m.new_def == -1);
     t = ms() - t;
     assert(t >= 300 && t < 600);
+    done();
+
+    m = make(300, 2000); /* another default */
+    m.def = m.fallback = 2;
+    expect(&m, "", 2, 2, -1, 1);
+    m = make(300, 2000);
+    m.def = 2;
+    m.note = "start failed";
+    expect(&m, "", 0, 2, -1, 1);
+    m = make(2000, 4000); /* it is highlighted at first */
+    m.def = m.fallback = 2;
+    expect(&m, "sdu", 2, 2, -1, 0);
+    m = make(2000, 4000);
+    m.def = m.fallback = 2;
+    expect(&m, "sndu", 0, 2, -1, 0);
+    m = make(300, 4000); /* moved but not confirmed */
+    m.def = m.fallback = 2;
+    expect(&m, "n", 2, 2, -1, 1);
+
+    m = make(1500, 8000); /* held: the new default, and the menu goes on */
+    expect(&m, "snndhus", 2, 2, 2, 1);
+    m = make(1500, 8000);
+    expect(&m, "snndh", 2, 2, 2, 1); /* never released */
+    m = make(1500, 8000);
+    expect(&m, "sndhunndhusndu", 1, 0, 0, 0); /* twice, then another one started */
+    m = make(1500, 8000);
+    m.def = 2;
+    m.note = "start failed";
+    expect(&m, "snndhu", 2, 2, 2, 1);
+    m = make(1500, 8000);
+    m.def = -1; /* a default that is not installed stays if nothing is held */
+    expect(&m, "sndu", 1, -1, -1, 0);
+    m = make(1500, 8000);
+    expect(&m, "dnsu", 0, 0, -1, 0); /* next does not move while it is held */
+    m = make(600, 8000);
+    expect(&m, "sssssssssssss", 0, 0, -1, 1);
+    m = make(600, 400); /* the cap holds while it is held */
+    expect(&m, "dh", 0, 0, -1, 1);
+    m = make(1100, 8000);
+    m.fallback = 3;
+    assert(menu_run(&m) == 0 && !frames);
     done();
 
     for (int n = 0; n < 5; n++) { /* keys of two devices */
@@ -96,7 +171,7 @@ int main(int argc, char **argv)
         OK(1);
         OK(0); /* if it is read first */
         int r = menu_run(&m);
-        assert(r == n % 3 || r == 0);
+        assert((r == n % 3 || r == 0) && !m.timed_out && m.new_def == -1);
         done();
         m = make(2000, 4000);
         for (int i = 0; i < n; i++)
@@ -171,6 +246,22 @@ int main(int argc, char **argv)
         _exit(0);
     }
     assert(menu_run(&m) == 1);
+    done();
+    snprintf(name, sizeof(name), "%s/menu-default.raw", argv[1]);
+    m = make(5000, 20000);
+    m.def = m.fallback = 2;
+    shot = name;
+    shot_at = 1;
+    OK(0);
+    menu_run(&m);
+    done();
+    snprintf(name, sizeof(name), "%s/menu-failed.raw", argv[1]);
+    m = make(300, 20000);
+    m.def = 2;
+    m.note = "not installed";
+    shot = name;
+    shot_at = 1;
+    menu_run(&m);
     done();
     puts("menu: ok");
     return 0;

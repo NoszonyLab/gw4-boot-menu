@@ -6,7 +6,10 @@ AsteroidOS, on a Samsung Galaxy Watch 4 (SM-R870).
 ![The menu: One UI, Pixel (Wear OS), AsteroidOS](docs/menu.png)
 
 - lower button: next entry, upper button: start it
-- no button for 5 seconds starts One UI, and so does anything that goes wrong
+- upper button held for a second: make the entry the default (the dot)
+- no button for 5 seconds starts the default, at first One UI
+- anything that goes wrong starts One UI, and so does the timeout after a failed start of the default; the bottom
+  line says why
 - a system other than One UI starts once, the next restart is back in the menu
 
 ## Requirements
@@ -38,6 +41,11 @@ always did. The menu itself runs in a child process that is killed if it hangs.
 
 A chosen slot is armed through the files that `gsi_tool` uses in `/metadata`. The one that decides is written
 last, so a power loss in between ends in One UI. Nothing else in `/metadata` is touched.
+
+The default is in the file `bootmenu` on the cache partition; if it is damaged or unreadable, that means One UI.
+Before a timeout starts another system than One UI, the menu notes the time there. The next menu takes the start
+as failed if less than 3 minutes went by, or less than 30 after a crash (the bootloader says why the watch
+started), or if the clock cannot tell. The started system does not have to report anything.
 
 In recovery and charging mode, and when a one-shot boot is armed already, there is no menu.
 

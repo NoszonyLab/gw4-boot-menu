@@ -9,7 +9,9 @@
  * keeps the framebuffer open (see hold_display).
  *
  * PID 1 reads the state of DSU, a child shows the menu, and PID 1 arms the
- * chosen slot after the child has ended in time with a valid answer.
+ * chosen slot after the child has ended in time with a valid answer. Everything
+ * on the cache partition happens in children too, in a mount namespace that goes
+ * away with them.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -17,6 +19,7 @@
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -26,6 +29,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
@@ -34,6 +38,7 @@
 #include <unistd.h>
 
 #include "menu.h"
+#include "setting.h"
 #include "state.h"
 #include "supervise.h"
 
@@ -42,7 +47,9 @@
 #define PROC DIR_ "/p"
 #define SYS DIR_ "/s"
 #define META DIR_ "/m"
+#define CACHE DIR_ "/c"
 #define BLK DIR_ "/blk"
+#define CBLK DIR_ "/cblk"
 #define KMSG DIR_ "/kmsg"
 #define FB DIR_ "/fb"
 #define EV DIR_ "/ev"
@@ -53,11 +60,29 @@
 #define DEVICE_MS 3000     /* wait for the eMMC */
 #define DISPLAY_MS 1000    /* wait for the framebuffer and the keys */
 
-#define EXIT_CHOICE 0x40   /* exit code of the child: this plus the entry */
+#define CACHE_MS 5000      /* a child that reads or writes the setting */
+
+/* Exit code of the menu: this plus the system (0: One UI, n: slot n - 1), plus 4
+ * times the new default and one (0: no new one), plus 16 after a timeout. */
+#define EXIT_CHOICE 0x40
+/* Exit code of load(): this plus the default, plus 4 times the index in notes[]. */
+#define EXIT_SETTING 0x40
+
+/* Why a timeout starts One UI although that is not the default. The round screen
+ * has room for 14 characters. */
+enum { NOTE_NONE, NOTE_FAILED, NOTE_DAMAGED, NOTE_UNSAVED, NOTE_NO_CACHE, NOTE_GONE, NOTES };
+static const char *const notes[NOTES] = {
+    NULL, "start failed", "setting lost", "cannot save", "cannot read", "not installed",
+};
+
+_Static_assert(SLOT_N <= 2, "two bits in the exit codes");
 
 static char **g_argv, **g_envp;
 static int kmsg = -1;
 static unsigned present;   /* slots on this watch, a bit each */
+static char cmdline[8192];
+static struct setting setting; /* what is set, or what save() writes */
+static int note;
 
 static void say(const char *fmt, ...)
 {
@@ -283,7 +308,7 @@ static void survive_oom(void)
 static int menu_child(void)
 {
     static struct menu m;
-    int slot_of[MENU_MAX] = {-1}, n = 1, ok = 0;
+    int sys_of[MENU_MAX] = {0}, n = 1, ok = 0;
 
 #ifdef FAULT_HANG
     signal(SIGALRM, SIG_IGN);
@@ -294,13 +319,18 @@ static int menu_child(void)
     { int *volatile bad = (int *)8; *bad = 1; }
 #endif
     m.label[0] = "One UI";
+    m.def = setting.def ? -1 : 0;
     for (int i = 0; i < SLOT_N && n < MENU_MAX; i++) {
         if (present & 1u << i) {
             m.label[n] = slot_label[i];
-            slot_of[n++] = i;
+            if (setting.def == i + 1)
+                m.def = n;
+            sys_of[n++] = i + 1;
         }
     }
     m.n = n;
+    m.fallback = note ? 0 : m.def;
+    m.note = notes[note];
     m.idle_ms = IDLE_MS;
     m.cap_ms = CAP_MS;
 
@@ -324,25 +354,26 @@ static int menu_child(void)
     survive_oom(); /* inherited by the process that holds the display */
     hold_display(&m);
     close(fb_fd); /* here, not in exit: without hold() the panel goes off now */
-    return sel > 0 && sel < n ? EXIT_CHOICE + 1 + slot_of[sel] : EXIT_CHOICE;
+    return EXIT_CHOICE + sys_of[sel] + 4 * (m.new_def < 0 ? 0 : sys_of[m.new_def] + 1) + 16 * !!m.timed_out;
 }
 
-/* ---------- /metadata (PID 1) ---------- */
+/* ---------- partitions ---------- */
 
-/* Node of the partition named 'metadata', if there is exactly one. */
-static int make_metadata_node(void)
+/* Node of the partition with this name, if there is exactly one. */
+static int make_node(const char *name, const char *node)
 {
-    char path[300], buf[512];
+    char path[300], buf[512], line[40];
     int found = 0;
     unsigned ma = 0, mi = 0;
     DIR *d = opendir(SYS "/class/block");
     struct dirent *e;
 
+    snprintf(line, sizeof(line), "\nPARTNAME=%s\n", name);
     while (d && (e = readdir(d))) {
         if (e->d_name[0] == '.')
             continue;
         snprintf(path, sizeof(path), SYS "/class/block/%s/uevent", e->d_name);
-        if (read_file(path, buf, sizeof(buf)) <= 0 || !strstr(buf, "\nPARTNAME=metadata\n"))
+        if (read_file(path, buf, sizeof(buf)) <= 0 || !strstr(buf, line))
             continue;
         char *a = strstr(buf, "MAJOR="), *b = strstr(buf, "MINOR=");
         if (!a || !b || sscanf(a, "MAJOR=%u", &ma) != 1 || sscanf(b, "MINOR=%u", &mi) != 1)
@@ -353,16 +384,16 @@ static int make_metadata_node(void)
         closedir(d);
     if (found != 1)
         return -1;
-    unlink(BLK);
-    return mknod(BLK, S_IFBLK | 0600, makedev(ma, mi));
+    unlink(node);
+    return mknod(node, S_IFBLK | 0600, makedev(ma, mi));
 }
 
 /* ext4 without recorded errors. A journal to replay is fine: the mount of
  * first-stage init would replay it too. */
-static int ext4_is_sane(void)
+static int ext4_is_sane(const char *node)
 {
     unsigned char sb[64];
-    int fd = open(BLK, O_RDONLY | O_CLOEXEC);
+    int fd = open(node, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return 0;
     ssize_t n = pread(fd, sb, sizeof(sb), 1024);
@@ -371,41 +402,132 @@ static int ext4_is_sane(void)
     return n == sizeof(sb) && sb[56] == 0x53 && sb[57] == 0xef && (sb[58] & 3) == 1;
 }
 
-static int mount_metadata(int rw)
+static int mount_fs(const char *node, const char *dir, int rw)
 {
     unsigned long flags = MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | (rw ? 0 : MS_RDONLY);
     struct statvfs st;
 
-    if (!ext4_is_sane())
+    if (!ext4_is_sane(node))
         return -1;
     /* not the errors=panic of fstab */
-    if (mount(BLK, META, "ext4", flags, "errors=remount-ro") < 0)
+    if (mount(node, dir, "ext4", flags, "errors=remount-ro") < 0)
         return -1;
-    if (statvfs(META, &st) < 0 || (rw && (st.f_flag & ST_RDONLY))) {
-        umount2(META, MNT_DETACH);
+    if (statvfs(dir, &st) < 0 || (rw && (st.f_flag & ST_RDONLY))) {
+        umount2(dir, MNT_DETACH);
         return -1;
     }
-    int fd = open(META, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
-        umount2(META, MNT_DETACH);
+        umount2(dir, MNT_DETACH);
     return fd;
 }
 
-static void umount_metadata(int fd)
+static void umount_fs(const char *dir, int fd)
 {
     close(fd);
     for (int i = 0; i < 20; i++) {
-        if (umount(META) == 0)
+        if (umount(dir) == 0)
             return;
         sleep_ms(50);
     }
-    say("umount of metadata: %s", strerror(errno));
-    umount2(META, MNT_DETACH);
+    say("umount of %s: %s", dir, strerror(errno));
+    umount2(dir, MNT_DETACH);
 }
+
+/* ---------- the setting (children) ---------- */
+
+static long long rtc_now(void)
+{
+    char buf[32], *end;
+    if (read_file(SYS "/class/rtc/rtc0/since_epoch", buf, sizeof(buf)) <= 0)
+        return -1;
+    long long t = strtoll(buf, &end, 10);
+    return end != buf && *end == '\n' ? t : -1;
+}
+
+static int mount_cache(int rw)
+{
+#ifdef FAULT_CACHE
+    for (;;)
+        pause();
+#endif
+    if (make_node("cache", CBLK) < 0 || unshare(CLONE_NEWNS) < 0)
+        return -1;
+    return mount_fs(CBLK, CACHE, rw);
+}
+
+/* Writes the setting. */
+static int save(void)
+{
+    int fd, r;
+    if ((fd = mount_cache(1)) < 0)
+        return 1;
+    r = setting_write(fd, &setting);
+    umount_fs(CACHE, fd);
+    return r ? 1 : EXIT_SETTING;
+}
+
+/* Reads the setting, and judges the start that it may tell about: once, so the
+ * verdict is written down before the menu. */
+static int load(void)
+{
+    int fd, r, why = NOTE_NONE;
+    if ((fd = mount_cache(0)) < 0)
+        return 1;
+    r = setting_read(fd, &setting);
+    umount_fs(CACHE, fd);
+    if (r < 0)
+        why = NOTE_DAMAGED;
+    if (setting.trying) {
+        int reason = reset_reason(cmdline);
+        long long now = rtc_now();
+        int good = start_was_good(reason, setting.since, now);
+        say("%s was started at %lld, now %lld, reset reason %d: %s", slot_name[setting.def - 1], setting.since,
+            now, reason, good ? "good" : "failed");
+        setting.trying = 0;
+        why = save() != EXIT_SETTING ? NOTE_UNSAVED : good ? NOTE_NONE : NOTE_FAILED;
+    }
+    return EXIT_SETTING + setting.def + 4 * why;
+}
+
+static void read_setting(void)
+{
+    int code = supervise(load, CACHE_MS);
+
+    note = NOTE_NO_CACHE;
+    if (code >= EXIT_SETTING) {
+        setting.def = (code - EXIT_SETTING) % 4;
+        note = (code - EXIT_SETTING) / 4;
+    }
+    if (setting.def > SLOT_N || note >= NOTES) {
+        setting.def = 0;
+        note = NOTE_NO_CACHE;
+    }
+    if (!note && setting.def && !(present & 1u << (setting.def - 1)))
+        note = NOTE_GONE;
+    say("default %d, %s", setting.def, note ? notes[note] : "ok");
+}
+
+/* The result of the menu, after what it means for the setting. */
+static int settle(int sys, int new_def, int timed_out)
+{
+    const int trying = timed_out && sys;
+
+    if (new_def < 0 && !trying)
+        return sys;
+    setting.def = new_def < 0 ? sys : new_def;
+    setting.trying = trying;
+    setting.since = trying ? rtc_now() : 0;
+    if (supervise(save, CACHE_MS) == EXIT_SETTING)
+        return sys;
+    say("the setting is not saved");
+    return timed_out ? 0 : sys;
+}
+
+/* ---------- PID 1 ---------- */
 
 static void menu(void)
 {
-    static char cmdline[8192];
     enum dsu_state st;
     int fd, t = 0;
 
@@ -420,36 +542,43 @@ static void menu(void)
     /* no MS_RDONLY: the superblock would be shared if anything kept it alive */
     if (mount("sysfs", SYS, "sysfs", 0, NULL) < 0)
         return;
-    while (make_metadata_node() < 0) {
+    while (make_node("metadata", BLK) < 0) {
         if ((t += 100) > DEVICE_MS) {
             say("no metadata partition");
             return;
         }
         sleep_ms(100);
     }
-    if ((fd = mount_metadata(0)) < 0) {
+    if ((fd = mount_fs(BLK, META, 0)) < 0) {
         say("metadata does not mount: %s", strerror(errno));
         return;
     }
     st = dsu_scan(fd, &present);
-    umount_metadata(fd);
+    umount_fs(META, fd);
     if (st != DSU_IDLE || !present) {
         say("%s", st == DSU_ARMED ? "DSU is armed already" : "no DSU slots");
         return;
     }
 
+    read_setting();
     int code = supervise(menu_child, CHILD_MS);
     say("menu ended with %d", code);
-    int slot = code - EXIT_CHOICE - 1;
+    if (code < EXIT_CHOICE)
+        return;
+    code -= EXIT_CHOICE;
+    int slot = settle(code % 4, code / 4 % 4 - 1, code / 16 % 2) - 1;
+#ifdef FAULT_POWER
+    reboot(RB_POWER_OFF);
+#endif
     if (slot < 0 || slot >= SLOT_N)
         return;
-    if ((fd = mount_metadata(1)) < 0) {
+    if ((fd = mount_fs(BLK, META, 1)) < 0) {
         say("metadata does not mount read-write: %s", strerror(errno));
         return;
     }
     say("slot %s %s", slot_name[slot], dsu_arm(fd, slot) == 0 ? "armed" : "NOT armed");
     syncfs(fd);
-    umount_metadata(fd);
+    umount_fs(META, fd);
 }
 
 /* ---------- handover ---------- */
@@ -483,12 +612,12 @@ static void restore_init(void)
 
 static void handover(void)
 {
-    static const char *const nodes[] = {BLK, KMSG, FB, EV}, *const mounts[] = {META, SYS, PROC};
-    for (unsigned i = 0; i < 3; i++) {
+    static const char *const nodes[] = {BLK, CBLK, KMSG, FB, EV}, *const mounts[] = {CACHE, META, SYS, PROC};
+    for (unsigned i = 0; i < 4; i++) {
         umount2(mounts[i], MNT_DETACH);
         rmdir(mounts[i]);
     }
-    for (unsigned i = 0; i < 4; i++)
+    for (unsigned i = 0; i < 5; i++)
         unlink(nodes[i]);
     rmdir(DIR_);
     execve("/init", g_argv, g_envp);
@@ -525,6 +654,7 @@ int main(int argc, char **argv, char **envp)
     mkdir(PROC, 0700);
     mkdir(SYS, 0700);
     mkdir(META, 0700);
+    mkdir(CACHE, 0700);
     if (mknod(KMSG, S_IFCHR | 0600, makedev(1, 11)) == 0)
         kmsg = open(KMSG, O_WRONLY | O_CLOEXEC);
 #ifdef FAULT_PID1
