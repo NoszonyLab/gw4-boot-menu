@@ -16,7 +16,8 @@ AsteroidOS, on a Samsung Galaxy Watch 4 (SM-R870).
 
 - A Samsung Galaxy Watch 4 (SM-R870) with Magisk on One UI 6 and a kernel from
   [gw4-kernel-4.19](https://github.com/NoszonyLab/gw4-kernel-4.19), as set up by
-  [gw4-oneui6-downgrade](https://github.com/NoszonyLab/gw4-oneui6-downgrade).
+  [gw4-oneui6-downgrade](https://github.com/NoszonyLab/gw4-oneui6-downgrade). AsteroidOS needs the kernel of the
+  branch `r870-asteroid-bl2`, which also runs One UI.
 - The systems to start in DSU slots; slots without a system are not in the menu.
 - A way back: [galaxy-watch-wifi-recovery](https://github.com/NoszonyLab/galaxy-watch-wifi-recovery) on the
   recovery partition, and the current boot image on the computer.
