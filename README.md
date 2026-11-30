@@ -1,56 +1,52 @@
 # Boot menu for the Galaxy Watch 4
 
-A menu at power-on that chooses between One UI and the systems installed in DSU
-slots (Pixel Wear OS in `dsu`, AsteroidOS in `asteroid`) on a Samsung Galaxy
-Watch 4 (SM-R870). It is a small static program that runs as `/init` of the boot
-ramdisk, before Magisk and Android.
+A menu at power-on that starts One UI or a system in a DSU slot, such as Wear OS from the Pixel Watch or
+AsteroidOS, on a Samsung Galaxy Watch 4 (SM-R870).
 
-- Lower key: next entry. Upper key: start the highlighted entry.
-- Without a key for 5 seconds, and 20 seconds after the menu appeared at the
-  latest, One UI starts.
-- A system other than One UI is started once, like `gsi_tool enable -s -d <slot>`
-  does it. The next restart shows the menu again and goes to One UI by default.
-- Only slots with `/metadata/gsi/dsu/<slot>/lp_metadata` are in the menu. With no
-  such slot, in recovery, in charger mode, and when a DSU boot is armed
-  already (`svc power reboot dsu`), there is no menu.
-- Anything that goes wrong ends in a normal boot of One UI.
+![The menu: One UI, Pixel (Wear OS), AsteroidOS](docs/menu.png)
 
-## How it works
+- lower button: next entry, upper button: start it
+- no button for 5 seconds starts One UI, and so does anything that goes wrong
+- a system other than One UI starts once, the next restart is back in the menu
 
-The previous `/init` (`magiskinit`) is kept in `/.bootmenu/init`. The program puts
-it back first. At the end it removes `/.bootmenu`, leaves nothing mounted, and executes /init with
-the same arguments and environment.
+## Requirements
 
-The menu runs in a child process. PID 1 waits for it, kills it after a deadline,
-and arms the chosen slot only if it ended with a valid answer. `/metadata` is
-mounted read-only to find the slots and read-write only to arm one; the only files
-written are `install_status`, `active` and `one_shot_boot` in
-`/metadata/gsi/dsu`, `install_status` last. A file system with recorded errors is
-not touched. Messages go to the kernel log (`dmesg | grep bootmenu`).
+- A Samsung Galaxy Watch 4 (SM-R870) with Magisk on One UI 6 and a kernel from
+  [gw4-kernel-4.19](https://github.com/NoszonyLab/gw4-kernel-4.19), as set up by
+  [gw4-oneui6-downgrade](https://github.com/NoszonyLab/gw4-oneui6-downgrade).
+- The systems to start in DSU slots; slots without a system are not in the menu.
+- A way back: [galaxy-watch-wifi-recovery](https://github.com/NoszonyLab/galaxy-watch-wifi-recovery) on the
+  recovery partition, and the current boot image on the computer.
 
-The kernel turns the panel off whenever an open framebuffer file goes away. After a
-menu a process named `bootmenu-hold` therefore stays until shutdown and holds it, so
-"Starting ..." is on the screen until the boot animation. If it is killed, the screen
-goes off once and comes back with the next wake.
-
-## Build
-
-Needs podman (or `CC=aarch64-linux-gnu-gcc`), `cpio`, `gzip`, Python 3 and
-`magiskboot` (x86_64, in `tools/` or `MAGISKBOOT`).
+## Install
 
 ```sh
 ./build.sh program
 ./build.sh insert boot.img boot-menu.img
-./build.sh remove boot-menu.img boot.img
+adb push boot-menu.img /data/local/tmp/
+adb shell "su -c 'dd if=/data/local/tmp/boot-menu.img of=/dev/block/by-name/boot bs=1M conv=fsync'"
 ```
 
-`insert` replaces `/init` and moves the old one; kernel, DTB, header and the rest of
-the ramdisk stay. Remove the menu before updating Magisk in the image, and insert it
-again afterwards.
+To update Magisk in the boot image, remove the menu first (`./build.sh remove boot-menu.img boot.img`) and
+insert it again afterwards.
 
-`./build.sh test` runs the tests on the PC; for the end-to-end ones in qemu, build
-a kernel with `tests/kernel.sh <linux-4.19.y source>` first.
+## How it works
+
+The menu is the first program in the boot ramdisk. It puts the real `/init`, which it has kept, back before it
+does anything else, and starts it afterwards: whatever the menu does or fails to do, the watch boots as it
+always did. The menu itself runs in a child process that is killed if it hangs.
+
+A chosen slot is armed through the files that `gsi_tool` uses in `/metadata`. The one that decides is written
+last, so a power loss in between ends in One UI. Nothing else in `/metadata` is touched.
+
+In recovery and charging mode, and when a one-shot boot is armed already, there is no menu.
+
+## Build
+
+Needs podman (or `CC=aarch64-linux-gnu-gcc`), `cpio`, `gzip`, Python 3 and the x86_64 `magiskboot` from a
+Magisk APK, in `tools/` or as `MAGISKBOOT`. `./build.sh test` runs the tests on the computer; those in qemu
+need a kernel from `tests/kernel.sh <linux-4.19.y source>`.
 
 ## License
 
-GPL-2.0-or-later, see `LICENSE.md`.
+GPL-2.0-or-later, see [`LICENSE.md`](LICENSE.md).
